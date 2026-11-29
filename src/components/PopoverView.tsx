@@ -7,6 +7,7 @@ import { ToggleSwitch } from "./ToggleSwitch";
 
 export function PopoverView({ state }: { state: AppStateSnapshot }) {
   const isActive = state.selectedProviderId !== null;
+  const hasIssue = state.setupIssue !== null;
   const visibleProviders = state.providers.filter((p) => p.isEnabledInMenuBar);
 
   return (
@@ -16,12 +17,14 @@ export function PopoverView({ state }: { state: AppStateSnapshot }) {
         <div className="flex items-center gap-2.5 px-1 py-0.5">
           <div
             className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
-              isActive
-                ? "bg-blue-500 text-white"
-                : "bg-gray-200 text-gray-500 dark:bg-white/10 dark:text-gray-400"
+              hasIssue
+                ? "bg-amber-500 text-white"
+                : isActive
+                  ? "bg-blue-500 text-white"
+                  : "bg-gray-200 text-gray-500 dark:bg-white/10 dark:text-gray-400"
             }`}
           >
-            {isActive ? (
+            {isActive || hasIssue ? (
               <Shield className="h-4 w-4" />
             ) : (
               <ShieldOff className="h-4 w-4" />
@@ -35,8 +38,14 @@ export function PopoverView({ state }: { state: AppStateSnapshot }) {
                 v{state.appVersion}
               </span>
             </div>
-            <div className="truncate text-[11px] text-gray-500 dark:text-gray-400">
-              {state.shortStatusText}
+            <div
+              className={`truncate text-[11px] ${
+                hasIssue
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-gray-500 dark:text-gray-400"
+              }`}
+            >
+              {state.isVerifyingSetup ? "Проверка DNS…" : state.shortStatusText}
             </div>
           </div>
 
@@ -50,7 +59,7 @@ export function PopoverView({ state }: { state: AppStateSnapshot }) {
           state={state}
           onSelectFastest={() => api.selectBestSmartProvider()}
           onInstallBridge={() => api.installBridgeManually()}
-          onEnableKeepVpn={() => api.setKeepDohOverVpn(true)}
+          onRepairSetup={() => api.repairDnsSetup()}
           onOpenRelease={(url) => api.openExternalUrl(url)}
           onOpenSettings={() => api.openWindow("settings")}
         />

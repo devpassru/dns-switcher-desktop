@@ -61,6 +61,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_state,
+            commands::check_setup_on_tray_open,
+            commands::repair_dns_setup,
             commands::select_provider,
             commands::toggle_dns_enabled,
             commands::check_all_providers_health,

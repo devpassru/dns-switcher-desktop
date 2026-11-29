@@ -59,6 +59,13 @@ export type UpdateStatus =
     }
   | { status: "failed"; message: string };
 
+export type DnsSetupIssue =
+  | { kind: "bridgeNotRunning" }
+  | { kind: "bridgeOutdated" }
+  | { kind: "port53Hijacked"; details: string }
+  | { kind: "systemDnsOverwritten"; currentServers: string[] }
+  | { kind: "resolverHijacked"; activeServers: string[]; isVpnActive: boolean };
+
 export interface AppStateSnapshot {
   appVersion: string;
   platform: string;
@@ -71,6 +78,9 @@ export interface AppStateSnapshot {
   isBridgeInstalled: boolean;
   isBridgeUpToDate: boolean;
   port53Conflict: string | null;
+  setupIssue: DnsSetupIssue | null;
+  isVerifyingSetup: boolean;
+  isRepairingSetup: boolean;
   autoFailoverEnabled: boolean;
   autostartEnabled: boolean;
   resetDnsOnQuit: boolean;

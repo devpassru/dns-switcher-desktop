@@ -3,31 +3,81 @@ import {
   AlertTriangle,
   ArrowDownCircle,
   Info,
+  Loader2,
   RefreshCw,
   WifiOff,
 } from "lucide-react";
-import type { AppStateSnapshot } from "../types/dns";
+import type { AppStateSnapshot, DnsSetupIssue } from "../types/dns";
 
 interface StatusBannersProps {
   state: AppStateSnapshot;
   onSelectFastest: () => void;
   onInstallBridge: () => void;
-  onEnableKeepVpn: () => void;
+  onRepairSetup: () => void;
   onOpenRelease: (url: string) => void;
   onOpenSettings: () => void;
+}
+
+function describeSetupIssue(issue: DnsSetupIssue): {
+  title: string;
+  subtitle: string;
+  isVpn: boolean;
+} {
+  switch (issue.kind) {
+    case "bridgeNotRunning":
+      return {
+        title: "DoH-мост не запущен",
+        subtitle: "Служба 127.0.0.1:53 остановлена",
+        isVpn: false,
+      };
+    case "bridgeOutdated":
+      return {
+        title: "Обновление DoH-моста",
+        subtitle: "Требуется обновить службу",
+        isVpn: false,
+      };
+    case "port53Hijacked":
+      return {
+        title: "Порт 53 перехвачен",
+        subtitle: issue.details,
+        isVpn: false,
+      };
+    case "systemDnsOverwritten":
+      return {
+        title: "Настройка DNS перехвачена",
+        subtitle:
+          issue.currentServers.length === 0
+            ? "Настройки DNS сброшены на DHCP"
+            : `Сторонний DNS: ${issue.currentServers.join(", ")}`,
+        isVpn: false,
+      };
+    case "resolverHijacked":
+      return {
+        title: issue.isVpnActive
+          ? "VPN перехватил наш DNS"
+          : "DNS-резолвер перехвачен",
+        subtitle:
+          issue.activeServers.length === 0
+            ? "Запросы уходят в обход 127.0.0.1"
+            : `Запросы уходят на ${issue.activeServers.join(", ")}`,
+        isVpn: issue.isVpnActive,
+      };
+  }
 }
 
 export function StatusBanners({
   state,
   onSelectFastest,
   onInstallBridge,
-  onEnableKeepVpn,
+  onRepairSetup,
   onOpenRelease,
   onOpenSettings,
 }: StatusBannersProps) {
   const activeHealth = state.selectedProviderId
     ? state.healthMap[state.selectedProviderId]
     : undefined;
+
+  const issue = state.setupIssue;
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -59,51 +109,60 @@ export function StatusBanners({
         </div>
       )}
 
-      {state.isBridgeInstalled && !state.isBridgeUpToDate && (
-        <div className="flex items-center gap-2 rounded-lg bg-amber-500/12 px-2.5 py-1.5">
-          <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-          <div className="min-w-0 flex-1">
-            <div className="text-[11px] font-semibold">Обновление DoH-моста</div>
-            <div className="text-[10px] text-gray-500 dark:text-gray-400">
-              Требуется обновить службу
+      {issue ? (
+        (() => {
+          const info = describeSetupIssue(issue);
+          const isOutdated = issue.kind === "bridgeOutdated";
+          return (
+            <div className="flex items-center gap-2 rounded-lg bg-amber-500/12 px-2.5 py-1.5">
+              {isOutdated ? (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              ) : info.isVpn ? (
+                <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-semibold">{info.title}</div>
+                <div className="truncate text-[10px] text-gray-500 dark:text-gray-400">
+                  {info.subtitle}
+                </div>
+              </div>
+              {state.isRepairingSetup ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-500" />
+              ) : (
+                <button
+                  type="button"
+                  onClick={isOutdated ? onInstallBridge : onRepairSetup}
+                  className="shrink-0 rounded bg-blue-500 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-600"
+                >
+                  {isOutdated ? "Обновить" : "Исправить"}
+                </button>
+              )}
             </div>
-          </div>
-          <button
-            type="button"
-            onClick={onInstallBridge}
-            className="shrink-0 rounded bg-blue-500 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-600"
-          >
-            Обновить
-          </button>
-        </div>
-      )}
-
-      {state.selectedProviderId &&
-        state.isDnsOverriddenByVpn &&
-        state.isBridgeUpToDate && (
+          );
+        })()
+      ) : (
+        state.isBridgeInstalled &&
+        !state.isBridgeUpToDate && (
           <div className="flex items-center gap-2 rounded-lg bg-amber-500/12 px-2.5 py-1.5">
-            <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-500" />
             <div className="min-w-0 flex-1">
-              <div className="text-[11px] font-semibold">
-                VPN использует свой DNS
-              </div>
+              <div className="text-[11px] font-semibold">Обновление DoH-моста</div>
               <div className="text-[10px] text-gray-500 dark:text-gray-400">
-                {!state.keepDohOverVpn
-                  ? "Удержание DoH поверх VPN выключено"
-                  : "Туннель перехватил системный DNS"}
+                Требуется обновить службу
               </div>
             </div>
-            {!state.keepDohOverVpn && (
-              <button
-                type="button"
-                onClick={onEnableKeepVpn}
-                className="shrink-0 rounded bg-blue-500 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-600"
-              >
-                Включить
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onInstallBridge}
+              className="shrink-0 rounded bg-blue-500 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-600"
+            >
+              Обновить
+            </button>
           </div>
-        )}
+        )
+      )}
 
       {state.providers.length === 0 && (
         <div className="flex items-center gap-2 rounded-lg bg-blue-500/12 px-2.5 py-1.5">

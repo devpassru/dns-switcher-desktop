@@ -3,6 +3,18 @@ use dns_core::models::{AppStateSnapshot, DNSResolutionRecord, FallbackDNSOption}
 use tauri::{AppHandle, State};
 
 #[tauri::command]
+pub async fn check_setup_on_tray_open(ctrl: State<'_, AppController>) -> Result<(), String> {
+    ctrl.check_setup_on_tray_open().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn repair_dns_setup(ctrl: State<'_, AppController>) -> Result<(), String> {
+    ctrl.repair_dns_setup().await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_app_state(ctrl: State<'_, AppController>) -> Result<AppStateSnapshot, String> {
     Ok(ctrl.snapshot().await)
 }

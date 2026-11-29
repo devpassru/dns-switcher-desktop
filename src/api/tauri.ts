@@ -9,6 +9,8 @@ import type {
 
 export const api = {
   getAppState: () => invoke<AppStateSnapshot>("get_app_state"),
+  checkSetupOnTrayOpen: () => invoke<void>("check_setup_on_tray_open"),
+  repairDnsSetup: () => invoke<void>("repair_dns_setup"),
   selectProvider: (id: string) => invoke<void>("select_provider", { id }),
   toggleDnsEnabled: (enabled: boolean) =>
     invoke<void>("toggle_dns_enabled", { enabled }),

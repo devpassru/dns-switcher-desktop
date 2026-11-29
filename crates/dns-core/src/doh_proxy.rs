@@ -7,7 +7,9 @@ use crate::dns_packet::{
 use crate::history::DNSHistoryStore;
 use crate::models::{DNSProvider, ProviderHealth, ResolutionSource};
 use crate::platform::SystemDnsBackend;
-use crate::rules::{is_domain_excluded, is_valid_non_loopback_ipv4, normalize_domain_rule};
+use crate::rules::{
+    is_domain_excluded, is_fake_ip_address, is_valid_non_loopback_ipv4, normalize_domain_rule,
+};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -16,6 +18,31 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
+
+pub const HEALTH_PROBE_DOMAIN_SUFFIX: &str = "dnsswitcher.internal";
+pub const HEALTH_PROBE_EXPECTED_IP: &str = "127.0.53.1";
+
+pub fn is_health_probe_domain(domain: &str) -> bool {
+    let clean = domain.trim().trim_matches('.').to_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    clean == HEALTH_PROBE_DOMAIN_SUFFIX || clean.ends_with(&format!(".{HEALTH_PROBE_DOMAIN_SUFFIX}"))
+}
+
+pub fn filter_valid_bootstrap_ips(ips: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in ips {
+        let trimmed = raw.trim();
+        if is_valid_non_loopback_ipv4(trimmed)
+            && !is_fake_ip_address(trimmed)
+            && !out.iter().any(|existing: &String| existing == trimmed)
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
 
 #[derive(Clone)]
 struct CacheEntry {
@@ -223,7 +250,10 @@ impl LocalDoHProxy {
             g.clear();
         }
         if let Ok(mut g) = self.state.bootstrap_cache.lock() {
-            g.clear();
+            let now = Instant::now();
+            g.retain(|_, entry| {
+                entry.expires_at > now && !filter_valid_bootstrap_ips(&entry.ips).is_empty()
+            });
         }
         self.clear_cache();
     }
@@ -292,6 +322,15 @@ impl LocalDoHProxy {
 
         let qtype_str = qtype_name(qtype);
         let clean_domain = domain.trim_matches('.').to_lowercase();
+
+        // 0. Internal canary probe check (used for tray-open verification without polluting history)
+        if is_health_probe_domain(&clean_domain) {
+            let expected = vec![HEALTH_PROBE_EXPECTED_IP.to_string()];
+            return Some(
+                synthesize_bootstrap_response(query, &expected, 0)
+                    .unwrap_or_else(|| build_failure_response(query, 2)),
+            );
+        }
 
         // 1. Bootstrap anti-recursion check
         if let Some(matched) = providers.iter().find(|p| {
@@ -629,6 +668,7 @@ impl LocalDoHProxy {
 fn build_http_client(weak_state: Arc<std::sync::Weak<SharedState>>) -> reqwest::Client {
     reqwest::Client::builder()
         .dns_resolver(Arc::new(BootstrapDnsResolver { state: weak_state }))
+        .no_proxy()
         .timeout(Duration::from_millis(2400))
         .connect_timeout(Duration::from_millis(1800))
         .pool_max_idle_per_host(16)
@@ -764,7 +804,7 @@ async fn execute_http_request(req: reqwest::RequestBuilder) -> DoHResult {
 }
 
 async fn resolve_bootstrap_ips_for_host(state: &Arc<SharedState>, clean_domain: &str) -> Vec<String> {
-    if is_valid_non_loopback_ipv4(clean_domain) {
+    if is_valid_non_loopback_ipv4(clean_domain) && !is_fake_ip_address(clean_domain) {
         return vec![clean_domain.to_string()];
     }
 
@@ -784,24 +824,58 @@ async fn resolve_bootstrap_ips_for_host(state: &Arc<SharedState>, clean_domain: 
         let dot_h = p.dot_host.trim_matches('.').to_lowercase();
         doh_h == clean_domain || dot_h == clean_domain
     }) {
-        if !p.bootstrap_ips.is_empty() {
-            return p.bootstrap_ips.clone();
+        let clean_static = filter_valid_bootstrap_ips(&p.bootstrap_ips);
+        if !clean_static.is_empty() {
+            return clean_static;
         }
     }
 
     // 2. Check dynamic bootstrap cache
     if let Ok(cache) = state.bootstrap_cache.lock() {
         if let Some(entry) = cache.get(clean_domain) {
-            if entry.expires_at > Instant::now() && !entry.ips.is_empty() {
-                return entry.ips.clone();
+            if entry.expires_at > Instant::now() {
+                let clean_cached = filter_valid_bootstrap_ips(&entry.ips);
+                if !clean_cached.is_empty() {
+                    return clean_cached;
+                }
             }
         }
     }
 
-    // 3. Query system/DHCP DNS directly via UDP
+    // 3. Query physical DHCP DNS first, then remaining system/VPN DNS servers (rejecting FakeIPs)
     let query = build_a_query(clean_domain, 0x7788);
+    let backend = state.backend.clone();
+    let dhcp_server = tokio::task::spawn_blocking(move || backend.detect_dhcp_dns_server())
+        .await
+        .ok()
+        .flatten();
+    if let Some(dhcp) = dhcp_server.as_deref() {
+        if !is_fake_ip_address(dhcp) {
+            if let Ok(ip) = dhcp.parse::<IpAddr>() {
+                if let Some(reply) = send_udp_dns(&query, SocketAddr::new(ip, 53), 700).await {
+                    if rcode(&reply) == 0 {
+                        let ips = filter_valid_bootstrap_ips(&extract_a_records(&reply));
+                        if !ips.is_empty() {
+                            let ttl = extract_min_ttl(&reply, 3600).max(1800) as u64;
+                            if let Ok(mut cache) = state.bootstrap_cache.lock() {
+                                cache.insert(
+                                    clean_domain.to_string(),
+                                    BootstrapEntry {
+                                        ips: ips.clone(),
+                                        expires_at: Instant::now() + Duration::from_secs(ttl),
+                                    },
+                                );
+                            }
+                            return ips;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(reply) = resolve_via_system_dns(state, &query, fallback_opt.as_deref(), &providers).await {
-        let ips = extract_a_records(&reply);
+        let ips = filter_valid_bootstrap_ips(&extract_a_records(&reply));
         if !ips.is_empty() {
             let ttl = extract_min_ttl(&reply, 3600).max(1800) as u64;
             if let Ok(mut cache) = state.bootstrap_cache.lock() {
@@ -820,8 +894,8 @@ async fn resolve_bootstrap_ips_for_host(state: &Arc<SharedState>, clean_domain: 
     // 4. Emergency rescue DNS for DoH host bootstrap
     for rescue in ["77.88.8.8", "1.1.1.1", "8.8.8.8"] {
         if let Ok(ip) = rescue.parse::<IpAddr>() {
-            if let Some(reply) = send_udp_dns(&query, SocketAddr::new(ip, 53), 1500).await {
-                let ips = extract_a_records(&reply);
+            if let Some(reply) = send_udp_dns(&query, SocketAddr::new(ip, 53), 1000).await {
+                let ips = filter_valid_bootstrap_ips(&extract_a_records(&reply));
                 if !ips.is_empty() {
                     if let Ok(mut cache) = state.bootstrap_cache.lock() {
                         cache.insert(
@@ -1052,5 +1126,27 @@ mod tests {
         assert_eq!(rcode(&resp_fail), 2);
         let records = history.records();
         assert_eq!(records.first().unwrap().source, ResolutionSource::Error);
+
+        // 3. Canary probe resolves to 127.0.53.1 without polluting history
+        let before_probe_count = history.records().len();
+        let q_probe = build_a_query("probe-test123.dnsswitcher.internal", 0x4444);
+        let resp_probe = proxy.resolve_dns_query(&q_probe).await.unwrap();
+        assert_eq!(transaction_id(&resp_probe), 0x4444);
+        assert_eq!(rcode(&resp_probe), 0);
+        assert_eq!(
+            extract_a_records(&resp_probe),
+            vec![HEALTH_PROBE_EXPECTED_IP.to_string()]
+        );
+        assert_eq!(history.records().len(), before_probe_count);
+
+        // 4. FakeIP filtering for bootstrap IPs
+        let filtered = filter_valid_bootstrap_ips(&[
+            "198.18.0.2".to_string(),
+            "172.19.0.2".to_string(),
+            "127.0.0.1".to_string(),
+            "94.140.14.14".to_string(),
+            "94.140.14.14".to_string(),
+        ]);
+        assert_eq!(filtered, vec!["94.140.14.14".to_string()]);
     }
 }

@@ -1,17 +1,19 @@
 use dns_core::bridge_ipc::{
-    is_bridge_running, send_ipc_request, BridgeRequest, BridgeResponse, BRIDGE_VERSION,
+    is_bridge_running, send_ipc_request, send_udp_dns, BridgeRequest, BridgeResponse,
+    BRIDGE_DNS_ADDR, BRIDGE_VERSION,
 };
 use dns_core::config::{load_settings, save_settings};
-use dns_core::doh_proxy::LocalDoHProxy;
+use dns_core::dns_packet::{build_a_query, extract_a_records};
+use dns_core::doh_proxy::{LocalDoHProxy, HEALTH_PROBE_DOMAIN_SUFFIX, HEALTH_PROBE_EXPECTED_IP};
 use dns_core::history::DNSHistoryStore;
 use dns_core::models::{
-    AppSettings, AppStateSnapshot, DNSProvider, DNSResolutionRecord, FallbackDNSOption,
-    ProviderHealth, UpdateStatus,
+    AppSettings, AppStateSnapshot, DNSProvider, DNSResolutionRecord, DnsSetupIssue,
+    FallbackDNSOption, ProviderHealth, UpdateStatus,
 };
 use dns_core::platform::{default_backend, resolve_fallback_dns_ip, SystemDnsBackend};
 use dns_core::rules::{is_valid_non_loopback_ipv4, parse_domain_rules};
 use dns_core::updater;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -25,6 +27,9 @@ struct RuntimeState {
     is_bridge_installed: bool,
     is_bridge_up_to_date: bool,
     port53_conflict: Option<String>,
+    setup_issue: Option<DnsSetupIssue>,
+    is_verifying_setup: bool,
+    is_repairing_setup: bool,
     is_dns_overridden_by_vpn: bool,
     is_vpn_active: bool,
     resolved_fallback_ip: String,
@@ -76,6 +81,9 @@ impl AppController {
             is_bridge_installed: false,
             is_bridge_up_to_date: false,
             port53_conflict: None,
+            setup_issue: None,
+            is_verifying_setup: false,
+            is_repairing_setup: false,
             is_dns_overridden_by_vpn: false,
             is_vpn_active: false,
             resolved_fallback_ip: if initial_fb == "disabled" {
@@ -273,6 +281,9 @@ impl AppController {
             is_bridge_installed: g.is_bridge_installed,
             is_bridge_up_to_date: g.is_bridge_up_to_date,
             port53_conflict: g.port53_conflict.clone(),
+            setup_issue: g.setup_issue.clone(),
+            is_verifying_setup: g.is_verifying_setup,
+            is_repairing_setup: g.is_repairing_setup,
             auto_failover_enabled: g.settings.auto_failover_enabled,
             autostart_enabled: g.settings.autostart_enabled,
             reset_dns_on_quit: g.settings.reset_dns_on_quit,
@@ -386,6 +397,7 @@ impl AppController {
                 g.status_message = format!("Прямой DNS: {}", current_servers.join(", "));
             } else {
                 g.settings.selected_provider_id = None;
+                g.setup_issue = None;
                 if current_servers.is_empty() {
                     g.active_mode_text = "Системный DNS (DHCP роутера)".to_string();
                 } else {
@@ -395,6 +407,204 @@ impl AppController {
         }
 
         self.emit_state().await;
+    }
+
+    async fn probe_port53_canary(&self) -> bool {
+        let nonce = &uuid::Uuid::new_v4().to_string()[..8];
+        let host = format!("probe-{nonce}.{HEALTH_PROBE_DOMAIN_SUFFIX}");
+        let query = build_a_query(&host, 0x5353);
+        let Ok(addr) = BRIDGE_DNS_ADDR.parse::<std::net::SocketAddr>() else {
+            return false;
+        };
+        let Some(reply) = send_udp_dns(&query, addr, 450).await else {
+            return false;
+        };
+        extract_a_records(&reply)
+            .iter()
+            .any(|ip| ip == HEALTH_PROBE_EXPECTED_IP)
+    }
+
+    async fn probe_system_resolver_canary(&self) -> bool {
+        let nonce = &uuid::Uuid::new_v4().to_string()[..8];
+        let target = format!("probe-{nonce}.{HEALTH_PROBE_DOMAIN_SUFFIX}:0");
+        let Ok(res) = tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::net::lookup_host(target.clone()),
+        )
+        .await
+        else {
+            return false;
+        };
+        let Ok(addrs) = res else {
+            return false;
+        };
+        let matched = addrs
+            .into_iter()
+            .any(|a| a.ip().to_string() == HEALTH_PROBE_EXPECTED_IP);
+        matched
+    }
+
+    pub async fn check_setup_on_tray_open(&self) {
+        self.refresh_system_state().await;
+
+        let should_check = {
+            let mut g = self.state.lock().await;
+            let active = g.settings.selected_provider_id.is_some();
+            if !active || g.is_verifying_setup || g.is_repairing_setup {
+                if !active {
+                    g.setup_issue = None;
+                }
+                false
+            } else {
+                g.is_verifying_setup = true;
+                true
+            }
+        };
+        if !should_check {
+            return;
+        }
+        self.emit_state().await;
+
+        let bridge_running = is_bridge_running().await;
+        let port53_ok = if bridge_running {
+            self.probe_port53_canary().await
+        } else {
+            false
+        };
+        let sys_ok = self.probe_system_resolver_canary().await;
+
+        let backend = self.backend.clone();
+        let (up_to_date, current_servers, vpn_overridden, vpn_active, vpn_dns_servers) =
+            tokio::task::spawn_blocking(move || {
+                (
+                    backend.is_bridge_binary_up_to_date(),
+                    backend.current_system_dns_servers(),
+                    backend.is_global_dns_overridden_by_vpn(),
+                    backend.has_active_vpn_interface(),
+                    backend.detect_active_vpn_dns_servers(&HashSet::new()),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| (false, Vec::new(), false, false, Vec::new()));
+
+        let issue = if !bridge_running {
+            Some(DnsSetupIssue::BridgeNotRunning)
+        } else if !up_to_date {
+            Some(DnsSetupIssue::BridgeOutdated)
+        } else if !port53_ok {
+            Some(DnsSetupIssue::Port53Hijacked {
+                details: "Порт 127.0.0.1:53 не перенаправляет запросы в AI DNS".to_string(),
+            })
+        } else if !sys_ok {
+            if !current_servers.iter().any(|s| s == "127.0.0.1") {
+                Some(DnsSetupIssue::SystemDnsOverwritten { current_servers })
+            } else if vpn_overridden || vpn_active {
+                Some(DnsSetupIssue::ResolverHijacked {
+                    active_servers: vpn_dns_servers,
+                    is_vpn_active: vpn_active,
+                })
+            } else {
+                Some(DnsSetupIssue::ResolverHijacked {
+                    active_servers: current_servers,
+                    is_vpn_active: false,
+                })
+            }
+        } else {
+            None
+        };
+
+        {
+            let mut g = self.state.lock().await;
+            g.is_verifying_setup = false;
+            g.is_bridge_installed = bridge_running;
+            g.is_bridge_up_to_date = bridge_running && up_to_date;
+            g.is_vpn_active = vpn_active;
+            g.is_dns_overridden_by_vpn = matches!(issue, Some(DnsSetupIssue::ResolverHijacked { is_vpn_active: true, .. }));
+            g.setup_issue = issue.clone();
+            if let Some(ref iss) = issue {
+                match iss {
+                    DnsSetupIssue::BridgeNotRunning => {
+                        g.status_message = "Служба DoH-моста 127.0.0.1:53 остановлена".to_string();
+                    }
+                    DnsSetupIssue::BridgeOutdated => {
+                        g.status_message = format!("Обновите DoH-мост до v{BRIDGE_VERSION}");
+                    }
+                    DnsSetupIssue::Port53Hijacked { details } => {
+                        g.status_message = details.clone();
+                    }
+                    DnsSetupIssue::SystemDnsOverwritten { .. } => {
+                        g.status_message = "Настройка DNS перехвачена сторонним приложением".to_string();
+                    }
+                    DnsSetupIssue::ResolverHijacked { is_vpn_active, .. } => {
+                        g.status_message = if *is_vpn_active {
+                            "VPN перехватил системный DNS".to_string()
+                        } else {
+                            "Системный резолвер перехвачен".to_string()
+                        };
+                    }
+                }
+            }
+        }
+        self.emit_state().await;
+    }
+
+    pub async fn repair_dns_setup(&self) {
+        let target_id = {
+            let mut g = self.state.lock().await;
+            if g.is_repairing_setup {
+                return;
+            }
+            g.is_repairing_setup = true;
+            g.status_message = "Восстановление настройки DoH…".to_string();
+            g.settings
+                .selected_provider_id
+                .clone()
+                .or_else(|| g.settings.last_selected_provider_id.clone())
+                .or_else(|| {
+                    g.settings
+                        .providers
+                        .iter()
+                        .find(|p| p.is_enabled_in_menu_bar)
+                        .or_else(|| g.settings.providers.first())
+                        .map(|p| p.id.clone())
+                })
+        };
+        self.emit_state().await;
+
+        let Some(provider_id) = target_id else {
+            let mut g = self.state.lock().await;
+            g.is_repairing_setup = false;
+            g.status_message = "Добавьте DNS-сервер в Настройках".to_string();
+            drop(g);
+            self.emit_state().await;
+            return;
+        };
+
+        self.proxy.reset_network_connections();
+        self.proxy.start_if_needed();
+
+        let need_bridge = !is_bridge_running().await || !self.probe_port53_canary().await;
+        if need_bridge {
+            self.install_bridge_manually().await;
+        }
+
+        {
+            let mut g = self.state.lock().await;
+            if !g.settings.keep_doh_over_vpn {
+                g.settings.keep_doh_over_vpn = true;
+                let _ = save_settings(&g.settings);
+            }
+        }
+
+        self.select_provider(provider_id).await;
+        let _ = self.flush_dns_cache_internal().await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        {
+            let mut g = self.state.lock().await;
+            g.is_repairing_setup = false;
+        }
+        self.check_setup_on_tray_open().await;
     }
 
     async fn apply_system_dns(&self, servers: Vec<String>) -> Result<(), String> {

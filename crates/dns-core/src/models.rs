@@ -212,6 +212,26 @@ pub enum UpdateStatus {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DnsSetupIssue {
+    BridgeNotRunning,
+    BridgeOutdated,
+    Port53Hijacked {
+        details: String,
+    },
+    SystemDnsOverwritten {
+        #[serde(rename = "currentServers")]
+        current_servers: Vec<String>,
+    },
+    ResolverHijacked {
+        #[serde(rename = "activeServers")]
+        active_servers: Vec<String>,
+        #[serde(rename = "isVpnActive")]
+        is_vpn_active: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStateSnapshot {
@@ -226,6 +246,9 @@ pub struct AppStateSnapshot {
     pub is_bridge_installed: bool,
     pub is_bridge_up_to_date: bool,
     pub port53_conflict: Option<String>,
+    pub setup_issue: Option<DnsSetupIssue>,
+    pub is_verifying_setup: bool,
+    pub is_repairing_setup: bool,
     pub auto_failover_enabled: bool,
     pub autostart_enabled: bool,
     pub reset_dns_on_quit: bool,

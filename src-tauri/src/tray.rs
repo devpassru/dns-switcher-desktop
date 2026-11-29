@@ -198,4 +198,10 @@ pub fn toggle_main_popover(app: &AppHandle, click_pos: Option<PhysicalPosition<f
 
     let _ = win.show();
     let _ = win.set_focus();
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let ctrl = app_handle.state::<AppController>();
+        ctrl.check_setup_on_tray_open().await;
+    });
 }
